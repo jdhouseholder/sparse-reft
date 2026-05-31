@@ -1,0 +1,14 @@
+*pretest
+*~
+*.pyc
+*.pt
+*.pkl
+.idea/
+.ruff_cache/
+__pycache__/
+out/
+predictions/
+
+# CS224N-distributed classification datasets — not redistributed here
+data/quora-*.csv
+data/ids-*.csv

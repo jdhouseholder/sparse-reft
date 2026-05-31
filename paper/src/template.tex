@@ -1,0 +1,544 @@
+\documentclass{article}
+
+\usepackage[final]{neurips_2019}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{amsfonts}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{lipsum}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{subcaption}
+
+\newcommand{\note}[1]{\textcolor{blue}{{#1}}}
+\newcommand{\zb}{\mathbf{z}}
+
+\title{
+  Sparse ReFT \\
+  \vspace{1em}
+  \small{\normalfont Stanford CS224N Default Project}
+}
+
+\author{
+  Jacob Householder \\
+  Department of Computer Science \\
+  Stanford University \\
+  \texttt{jdhouse@stanford.edu} \\
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+We propose combining Hard-Concrete Binary gates and $L_0$ regularization~\cite{louizos2018learningsparseneuralnetworks} with ReFT~\cite{reft} to induce sparsity over the applied interventions.
+This allows gradient descent to learn relevant intervention locations rather than treating them as hyperparameters.
+In our small scale experiments this results in 53.5\% to 55\% smaller interventions with minimal impact to task accuracy on two benchmarks.
+To demonstrate that our proposed method is viable and stable we evaluate relevant baselines, ablations, and a Pareto sweep over regularization strength.
+\end{abstract}
+
+
+\section{Key Information to include}
+\begin{itemize}
+    \item Mentor: Tristan Thrush
+    \item External Collaborators (if you have any): na
+    \item Sharing project: No
+    \item Late Days (if you are using any): 3 \\[0.25em]
+    \small
+    \begin{tabular}{l c}
+        \toprule
+        \textbf{Team member} & \textbf{Late days remaining} \\
+        \midrule
+        Jacob Householder & 3 \\
+        \midrule
+        Total pooled & 0 \\
+        Team size & 1 \\
+        Late days applied for the report & 3 \\
+        \bottomrule
+    \end{tabular}
+\end{itemize}
+
+% {\color{red} This template does not contain the full instruction set for this assignment; please refer back to the milestone instructions PDF.}
+
+\section{Introduction}
+% \lipsum[1][1-9] 
+ReFT is a framework for creating efficient task specific representations to steer LLM behavior.
+It exists at the intersection of efficient finetuning and interpretability.
+Transformer based NLP models embed semantics in their hidden states as they process inputs.
+Researchers have shown that careful edits of intermediate activations can cause desired downstream behavior.
+In this representation editing paradigm practitioners tune the representations rather than the generating model weights.
+ReFT is a family of these edits that enables light weight model customization, effectively, it enables a static large base model with small representation edits inserted at key points.
+
+\section{Related Work}
+Recently there have been many lightweight techniques to allow for efficient finetuning LLMs.
+They take advantage of the insight that the large models often have general latent representations and can be quickly adapted to a specific task with a small number of parameters.
+ReFT enables LLM steering towards a finetuning objective without updating lots of model weights.
+Current SOTA parameter efficient fine tuning methods (PEFTs, like Adapters \cite{pmlr-v97-houlsby19a, pfeiffer-etal-2020-mad, wang-etal-2022-adamix, he-etal-2022-sparseadapter, pmlr-v139-fu21a}, LoRA \cite{hu2022lora, liu2024doraweightdecomposedlowrankadaptation}, and prompt based methods \cite{li-liang-2021-prefix}) involve either updating a large amount of model weights or adding a large amount of new structure compared to ReFT.
+The authors base their work on the idea that LLMs may already have the ability to solve the desired downstream task, but need small targeted interventions to consistently perform the desired behavior \cite{geiger2024findingalignmentsinterpretablecausal, turner2024steeringlanguagemodelsactivation, NEURIPS2023_81b83900}.
+
+Notable sparse LoRA methods like SparseAdapter~\cite{he-etal-2022-sparseadapter} apply score based pruning. In contrast, we jointly learn the task and sparsity as we use an end-to-end differentiable mechanism.
+
+\section{Approach}
+ReFT provides a mechanism for small, targeted controllable changes to LLMs that are interpretable.
+We combine this with $L_0$ based sparsity in a natural manner to yield real parameter savings.
+
+\subsection{Introduction to interventions}
+We formalize an intervention $I$ is a tuple of intervention function, set of token positions, and layer.
+\begin{equation*}
+    I = \langle \Phi, P, L\rangle 
+\end{equation*}
+
+Interventions are applied to the output of the $l$-th layer during the forward pass as follows:
+\begin{equation*}
+    h^{(l)} = (\Phi(h^{(l)}_p) \; \text{if} \; p \in P \; \text{else} \; h^{(l)}_p)_{p \in 1,...,n}
+\end{equation*}
+In the context of ReFT, the model is frozen during fine tuning and the intervention function $\Phi$ is parameterized by learned parameters $\phi$.
+Position and layer locations for interventions are chosen as hyperparameters, concretely, they are fixed per training run.
+Training now only updates these interventions.
+
+
+\subsection{DiReFT}
+
+ReFT proposes using a small number of lightweight interchange interventions to finetune LLMs.
+The authors propose a framework where model behavior is modified by perturbing the hidden states rather than the weights.
+The authors propose two low rank variants of representation fine tuning: low rank linear subspace ReFT (LoReFT) and direct ReFT (DiReFT).
+LoReFT constrains the intervention $\Phi$ to 
+\begin{equation*}
+    \Phi(h) = h + R^\top (Wh + b - Rh)
+\end{equation*}
+with learned parameters $\phi = \{ R, W, b\}$.
+Note that $R \in \mathbb{R}^{r \times d}$ (st $r \leq d$) is a low rank matrix with orthonormal rows.
+DiReFT removes the orthogonality constraint and results in an intervention $\Phi$ as 
+\begin{equation*}
+    \Phi(h) = h + W_2^\top (W_1h + b)
+\end{equation*}
+The experiments suggest that these small targeted changes are often enough to perform well on a variety of downstream tasks.
+
+We make use of DiReFT in our experiments for simplicity.
+Further, we use a unique intervention per layer and position within our prefix and suffix ranges.
+We believe that it would be worth considering evaluating LoReFT in our experiment setup.
+
+\subsection{Sparse gating via Hard-Concrete $L_0$ regularization}
+Our goal is to automatically find a minimal set of non-redundant interventions.
+This can naturally be posed as a sparsity problem where we penalize the model for every intervention that it uses.
+We formalize this idea with $L_0$ regularization.
+
+The $L_0$ norm is the number of non-zero elements in a tensor.
+This norm is non-differentiable and has a combinatorial search space, thus directly computing it is intractable.
+There have been many works that have built up theory about how we can optimize this objective with differentiable surrogates.
+
+We make use of a differentiable surrogate introduced by Louizos et al~\cite{louizos2018learningsparseneuralnetworks}. The high level goal of the technique is to introduce differentiable binary gates that lead to true sparsity rather than small weights like $L_1$ and $L_2$ regularization.
+The core idea is to make each parameter a product of a binary gate and the underlying parameter.
+The technique then replaces the non-differentiable $L_0$ norm with a differentiable expectation over stochastic binary gates.
+
+\begin{equation*}
+    J(\theta) = \frac{1}{N} \sum_i \mathcal{L}(h(x_i; \theta), y_i) + \lambda ||\theta||_0 ,\quad 
+    ||\theta||_0 = \sum^{|\theta|}_{j=1} \mathbb{I}[\theta_j \neq 0]
+    \quad
+    \theta^* = \arg \min_{\theta} \{ J(\theta)\}
+\end{equation*}
+
+Now, consider the reparameterization of $\theta$,
+\begin{equation*}
+    \theta_j = z_j \tilde{\theta_j}, \quad z_j \in \{0, 1\}, \quad \tilde{\theta_j} \neq 0, \quad ||\theta||_0 = \sum^{|\theta|}_{j=1} z_j 
+\end{equation*}
+Now, we can treat each $z_j$ as a sample from a Bernoulli distribution with parameter $\pi_j$, $z_j \sim \text{Bernoulli}(\pi_j)$, then the objective is the expectation over $q(z|\pi)$ the distribution of gates,
+\begin{equation*}
+    J(\tilde{\theta}, \pi) = \mathbb{E}_{q(z|\pi)} \big[\frac{1}{N} \sum \mathcal{L}(h(x_i; \tilde{\theta} \odot \zb), y_i) \big] + \lambda \sum^{|\theta|}_{j=1}\pi_j \quad \tilde{\theta}^*, \pi^* = \arg \min_{\tilde{\theta}, \pi} \{ J(\theta) \} 
+\end{equation*}
+But, backpropagation does not work through Bernoulli variables (as they are discrete).
+So a continuous relaxation is employed.
+
+Now, for a continuous random variable $s \sim q(s|\phi)$ with parameters $\phi$, we can let the gates $\textbf{z}$ be the hard sigmoid rectification of $s$.
+\begin{equation*}
+    \zb = \min(1, \max(0, s))
+\end{equation*}
+Now, we can compute the probability that the gate $\zb$ is non zero (active) as
+\begin{equation*}
+    q(\zb \neq 0 | \phi) = 1 - Q(s \leq 0 | \phi)
+\end{equation*}
+given CDF $Q(\cdot)$ of $s$.
+This can now be used as a smooth surrogate as follows:
+\begin{equation*}
+    J(\theta, \phi) = \mathbb{E}_{q(s|\phi)} \big[ \frac{1}{N} \sum_{i=1}^{N} \mathcal{L}(h(x_i; \tilde{\theta} \odot g(s)), y_i) \big] + \lambda \sum_{j=1}^{|\theta|} (1 - Q(s \leq 0|\phi))
+\end{equation*}
+Now, through the reparameterization trick~\cite{kingma2014autoencodingvariationalbayes} we can express the objective as an expectation over the noise distribution $p(\epsilon)$ and deterministic differentiable transform $f$ of parameters $\phi$ and $\epsilon$
+\begin{equation*}
+    J(\theta, \phi) = \mathbb{E}_{p(\epsilon)} \big[ \frac{1}{N} \sum_{i=1}^{N} \mathcal{L}(h(x_i; \tilde{\theta} \odot g(f(\phi, \epsilon))), y_i) \big] + \lambda \sum_{j=1}^{|\theta|} (1 - Q(s_j \leq 0| \phi_j))
+\end{equation*}
+So, we can make the following Monte Carlo approximation
+\begin{equation*}
+    J(\theta, \phi) = \frac{1}{L}\sum_{l=1}^{L} \big( \frac{1}{N} \sum_{i=1}^{N} \mathcal{L}(h(x_i; \tilde{\theta} \odot \mathbf{z}), y_i) \big) + \lambda \sum_{j=1}^{|\theta|} (1 - Q(s_j \leq 0| \phi_j))
+\end{equation*}
+where
+\begin{equation*}
+    \mathbf{z} = g(f(\phi, \epsilon)) \quad \text{and} \quad \epsilon \sim p(\epsilon).
+\end{equation*}
+We will directly make use of this result.
+We will build our gates as PyTorch modules that do not take any input and are purely functions of their parameters $\phi$ and noise distribution $p(\epsilon)$.
+
+\subsection{Smoothing distribution: Binary Concrete}
+Given the previously derived objective, we make use of a binary concrete random variable $s$ in the interval $(0, 1)$ with PDF $q(s|\phi)$ and CDF $Q(s|\phi)$.
+The parameters for the distribution are $\phi = (\log \alpha, \beta)$, where $\log \alpha$ is location and $\beta$ is the temperature.
+The distribution is then stretched to the $(\gamma, \zeta)$ interval with $\gamma < 0$ and $\zeta > 1$.
+Finally, the hard sigmoid is applied on its random samples.
+Critically, this approximates the Bernoulli distribution and saturates to exactly $0$ or $1$ to enable true sparsity.
+\begin{equation*}
+    u \sim \mathcal{U}(0, 1), \quad s = \text{sigmoid}((\log u - \log (1-u) + \log \alpha) / \beta), \quad \bar{s} = s (\zeta - \gamma) + \gamma
+\end{equation*}
+\begin{equation*}
+    z = \min(1, \max(0, \bar{s}))
+\end{equation*}
+We directly implement the above equations in PyTorch for the training pass.
+
+Now, the regularization penalty can be expressed as follows
+\begin{equation*}
+    \lambda \sum|| \theta ||_0 = \lambda \sum_{j=1}^{|\theta|}(1-Q(0|\phi)) = \lambda \sum_{j=1}^{|\theta|} \text{sigmoid}(\log \alpha_j - \beta \log \frac{-\gamma}{\zeta}).
+\end{equation*}
+
+At evaluation time the gates are evaluated deterministically:
+\begin{equation*}
+    \hat{z} = \min(1, \max(0, \text{sigmoid}(\log \alpha) (\zeta - \gamma) + \gamma), \quad \theta^* = \tilde{\theta} \odot \hat{z}
+\end{equation*}
+
+We make use of these gates in a "group sparse" fashion where we turn off entire interventions by multiplying one gate by the entire output of an intervention at a given layer and position combination.
+
+We manually implement ReFT intervention modules.
+Naturally PyTorch decomposes models into layers, so we create one module that adds interventions at positions to a layer.
+We modify GPT-2 to allow for these optional module per layer.
+We add a routine to initialize the interventions after the model is loaded, this must be run before passing parameters to the optimizer.
+The user can configure which layers and positions have interventions.
+For efficient batching we only support dense position ranges, but it is straightforward to extend to sparse positions per layer.
+
+We create another intervention module that combines the binary gating mechanism with dense ReFT.
+These two methods combine rather nicely; we simply multiply each intervention (position, layer) by its gate and the gradients flow.
+
+In our configuration we apply interventions to the complete residual stream, so after the FFN in the GPT-2 layer.
+\begin{equation*}
+    \begin{split}
+        x &= x + \text{Dropout}(\text{Attn}(\text{LayerNorm}(x)))\\
+        h_{\text{out}} &= x + \text{Dropout}(\text{MLP}(\text{LayerNorm}(x)))\\
+        h_{\text{out}} &= h_{\text{out}} + \Phi_{l, P}(h_{\text{out}})\\
+    \end{split}
+\end{equation*}
+
+Sparse ReFT can thus be expressed as
+\begin{equation*}
+        h_{\text{out}} = h_{\text{out}} + \mathbf{z} \odot \Phi_{l, P}(h_{\text{out}})
+\end{equation*}
+where $\mathbf{z}$ is a learnable gate for positions in $P$ and 1 otherwise.
+For clarity, we note that sparse gating only applies to positions where interventions are defined.
+This results in intervention activations like in Figure~\ref{fig:heatmaps}.
+We see that in the sonnet generation experiments that the entire first two prefix positions are active and the later layers in the suffix are active.
+In the paraphrase plot we see that mainly the suffix interventions are present.
+
+\begin{figure}[htbp]
+    \centering
+    \begin{subfigure}[b]{0.45\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{figures/heat/sonnet/l0_ReFT-s11711-lam1.5-gate_heatmap.png}
+        \caption{Sonnet generation.}
+        \label{fig:sonnet_heatmap}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.45\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{figures/heat/paraphrase/l0_ReFT-s11711-lam0.3-gate_heatmap.png}
+        \caption{Paraphrase detection.}
+        \label{fig:paraphrase_heatmap}
+    \end{subfigure}
+    \caption{Active interventions after training.}
+    \label{fig:heatmaps}
+\end{figure}
+
+\section{Experiments}
+We evaluate our extension on the experiments as outlined in the default project:
+\begin{itemize}
+    \item Cloze-Style Paraphrase Detection
+    \item Sonnet Generation
+\end{itemize}
+We briefly describe the requirements for each task.
+
+\subsection{Paraphrase Detection}
+The paraphrase detection task makes use of the Quora dataset.
+It is a binary classification task, we attached a modified 2-class head (in $\mathbb{R}^{d \times 2}$) that either outputs the token for yes or no.
+Accuracy and f1 score are used to measure this dataset.
+
+\subsection{Sonnet Generation}
+The Sonnet generation dataset contains 154 sonnets from Shakespeare.
+The model is tasked with completing the sonnets and is measured based on the ChrF score of the completion~\cite{popovic2015chrf}.
+\subsection{Data}
+This is a default project. We used the datasets described in Table~\ref{tab:datasets}.
+\begin{table}[h!]
+    \centering
+    \begin{tabular}{l|l|l|l|l}
+        Dataset & Task & \# train examples & \# dev examples & \# test examples \\
+        \hline
+        Quora & Paraphrase detection & 14,506 & 20,215 & 40,431 \\
+        Sonnet & Sonnet generation & 143 & 0 & 12 \\
+    \end{tabular}
+    \caption{Datasets used.}
+    \label{tab:datasets}
+\end{table}
+
+\subsection{Evaluation method}
+% \lipsum[1][1-9] .
+We perform an ablation to evaluate the effectiveness of our method.
+We have performed a series of constructive benchmarks that build up to DiReFT.
+We first benchmark the baselines model.
+Then we introduce full fine tuning.
+Then we introduce DiReFT and see that we can achieve similar performance to full fine tuning with many fewer parameters.
+Then we introduce $L_0$ regularization to sparsify the ReFT interventions and see that we further lose negligible task performance.
+Then evaluate DiReFT initialized to fewer prefix and suffix positions.
+
+Critically, our $L_0$ ReFT experiments turn off interventions during evaluation. This means that sparsity translates to concrete parameter and computation reduction.
+
+Finally, we perform a sweep over regularization parameter $\lambda$, this controls the strength of the regularization, we find that the sparsity accuracy tradeoff is stable.
+
+\subsection{Experimental details}
+% \lipsum[1][1-9] 
+We aimed to keep our experiments as standard as possible to minimize external factors in our results.
+We fix as many hyperparameters as possible and run all experiments with them, see Table~\ref{tab:hyperparameters}.
+
+\begin{table}[htbp]
+    \centering
+    \begin{subtable}[t]{0.45\textwidth}
+        \centering
+        \begin{tabular}{l|l}
+            Hyperparameter & Value \\
+            \hline
+            Optimizer & Adam \\
+            Epochs & 10 \\
+            Batch Size & 8 \\
+            Model Variant & GPT-2 Small \\
+            ReFT Rank & 4 \\
+            Seeds & 11711, 11712, 11713\\
+            $\beta$ & $2/3$\\
+            $\gamma$ & -0.1 \\
+            $\zeta$ & 1.1\\
+        \end{tabular}
+        \caption{Common hyperparameter configuration.}
+        \label{tab:common_hyperparameters}
+    \end{subtable}
+    \hfill
+    \begin{subtable}[t]{0.45\textwidth}
+        \centering
+        \begin{tabular}{l|l|l}
+            Task & Hyperparameter & Value \\
+            \hline
+            Sonnet & Temperature & 1.2 \\
+            Sonnet & Top-P & 0.9 \\
+            Sonnet & Lambda & 1.5 \\
+            Sonnet & Gate LR Mult & 100 \\
+            Paraphrase & Lambda & 0.3 \\
+            Paraphrase & Gate LR Mult & 10 \\
+        \end{tabular}
+        \caption{Task specific parameters.}
+        \label{tab:sonnet_hyperparameters}
+    \end{subtable}
+    \caption{Hyperparameters.}
+    \label{tab:hyperparameters}
+\end{table}
+
+The main difference between benchmarks and the $L_0$ training runs is that we warm up the $\lambda$ parameter from $0$ to $\lambda_{\text{max}}$ over the course of training to allow the interventions to stabilize before the gates shut off.
+There is an interesting interplay between the two as the gates are generally randomly initialized and the $W_2$ matrix in the interventions is initialized to $0$, this leads to stable training, but requires training to determine what the intervention should be.
+If the gates ramp too fast and close, it becomes the case that very few interventions are active as they have not had a chance to properly learn.
+This necessitates a warm up schedule for $\lambda$, we chose a simple linear fractional warm up from zero to $\lambda$ over the entire duration of training.
+This allows the gates to form and ReFT to adequately intervene.
+To demonstrate that the choice of lambda is stable and predictable we provide Pareto frontiers of the task metric vs the sparsity for different $\lambda$ choices.
+
+Due to small dataset sizes we introduce a gate learning rate multiplier.
+The intuition here is that we need to push the gates closed within a reasonable amount of steps.
+We cannot just increase lambda as this increases the cost of having open gates and generally pushes training towards closing nearly all of the gates.
+We found that the Sonnet (the smaller dataset) required a larger multiplier to achieve meaningful sparsity within 10 epochs.
+
+We describe the ReFT experiment parameters in Table~\ref{tab:reft_configs}, all ReFT experiments intervene on all layers.
+
+\begin{table}[h]
+    \centering
+    \begin{tabular}{l|l|l}
+        Experiment & Prefix positions & Suffix positions \\
+        \hline
+        ReFT & $[0, 1, 2, 3]$ & $[-4, -3, -2, -1]$\\
+        Small ReFT & $[0, 1]$ & $[-2, -1]$\\
+        Sparse ReFT & $[0, 1, 2, 3]$ & $[-4, -3, -2, -1]$\\
+    \end{tabular}
+    \caption{ReFT configurations. We see that Small ReFT has 50\% of the parameters as ReFT and Sparse ReFT experiments.}
+    \label{tab:reft_configs}
+\end{table}
+
+\subsection{Results}
+% \lipsum[1][1-9] 
+We report our results in Table~\ref{tab:all_results}. 
+We see an appreciable gain in performance increase per parameter in our experiments.
+
+The first thing to observe is that all methods outperform the frozen baselines.
+For sonnet generation the entire model is frozen as the experiment makes use of all pretrained layers and does not introduce any new random layers.
+For paraphrase we train the custom paraphrase detection head only as this is a newly initialized layer, therefore we will see training and accuracy plots for frozen in task.
+
+
+\begin{table}[htbp]
+    \centering
+    \begin{subtable}[t]{0.45\textwidth}
+        \centering
+        \begin{tabular}{l|l|l|l}
+            Experiment & ChrF & Sparsity & \# Learned \\
+            \hline
+            Frozen & 39.50$\pm$0.6 & - & 0\\
+            Finetune & 41.70$\pm$0.3 & - & 124M \\
+            Small ReFT & 40.96$\pm$0.2 & - & 150K\\
+            ReFT & 41.28$\pm$0.2 & - & 295K\\
+            Sparse ReFT & 41.23 $\pm$0.570 & 53.5\% & 98K\\
+        \end{tabular}
+        \caption{Sonnet.}
+        \label{tab:sonnet_results}
+    \end{subtable}
+    \hfill
+    \begin{subtable}[t]{0.45\textwidth}
+        \centering
+        \begin{tabular}{l|l|l|l}
+            Experiment & Accuracy & Sparsity & \# Learned\\
+            \hline
+            Frozen & 0.666$\pm$0.003 & - & 1536\\
+            Finetune & 0.898$\pm$0.001 & - & 124M\\
+            Small ReFT & 0.844$\pm$0.001 & - & 150K\\
+            ReFT & 0.856$\pm$0.003 & - & 295K\\
+            Sparse ReFT & 0.852$\pm$0.003 & 55\% & 130K\\
+        \end{tabular}
+        \caption{Paraphrase detection.}
+        \label{tab:paraphrase_results}
+    \end{subtable}
+    \caption{Dev performance metrics.}
+    \label{tab:all_results}
+\end{table}
+
+\begin{figure}[htbp]
+    \centering
+    \begin{subfigure}[b]{0.45\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{figures/paraphrase_dev_acc.png}
+        \label{fig:paraphrase_dev_acc}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.45\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{figures/paraphrase_dev_f1.png}
+        \label{fig:paraphrase_dev_f1}
+    \end{subfigure}
+    \caption{Paraphrase accuracy and F1 on Dev Set.}
+    \label{fig:paraphrase_dev}
+\end{figure}
+
+\section{Analysis}
+In our results we see that Sparse ReFT is able to reduce the number of active interventions by 40\% to 60\% with minimal loss in task accuracy.
+Further, SparseReFT outperforms the baseline Small ReFT by 0.57 ChrF and 0.008 accuracy, this leads us to believe that $L_0$ is able to keep the important interventions and discard redundant interventions. We note that Sparse ReFT increases the variance across seeds. This is potentially due to the discrete nature of the gates at inference time. Differences over seeds can lead to structural differences at inference time.
+
+During parameter tuning we tried various ranks, and found that $4$ is the sweet spot. With more than $4$ there was little to no gain in task performance and with a reduction to 2 there was consistent loss in task performance.
+
+\subsection{Training stability}
+We generally see stable training loss across the experiments in Figure~\ref{fig:trainloss}.
+We see an increase in total loss as $\lambda$ is ramped in the $L_0$ experiments, the decomposition of task and train loss allows us to verify that the $L_0$ penalty does not destroy the signal from task loss.
+Further, when we decompose the $L_0$ training loss into the task loss and regularization penalty in Figure~\ref{fig:trainlossdecomp} we see that both smoothly decrease throughout training.
+
+
+\begin{figure}[htbp]
+    \centering
+    \begin{subfigure}[b]{0.45\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{figures/sonnet_train_loss.png}
+        \label{fig:sonnet_train_loss}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.45\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{figures/paraphrase_train_loss.png}
+        \label{fig:paraphrase_train_loss}
+    \end{subfigure}
+    \caption{Training Loss.}
+    \label{fig:trainloss}
+\end{figure}
+
+\begin{figure}[htbp]
+    \centering
+    \begin{subfigure}[b]{0.45\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{figures/sonnet_l0_loss_decomp.png}
+        \label{fig:sonnet_l0_decomp}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.45\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{figures/paraphrase_l0_loss_decomp.png}
+        \label{fig:paraphrase_l0_decomp}
+    \end{subfigure}
+    \caption{$L_0$ training loss decomposition. We see both task loss and $L_0$ loss decrease over time.}
+    \label{fig:trainlossdecomp}
+\end{figure}
+
+
+\subsection{Sparsity analysis}
+To better understand the performance of the sparse binary gates we analyze a few different metrics.
+Here in Figure~\ref{fig:pareto} we visualize task accuracy vs sparsity at different lambdas. We see that for our experiment configuration that increased sparsity does not lead to a dramatic decrease in task performance.
+In fact, on the sonnet generation task the sparse interventions perform nearly the same as the non-sparse ones. 
+
+\begin{figure}[htbp]
+    \centering
+    \begin{subfigure}[b]{0.45\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{figures/sonnet_pareto.png}
+        \label{fig:sonnet_pareto}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.45\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{figures/paraphrase_pareto.png}
+        \label{fig:paraphrase_pareto}
+    \end{subfigure}
+    \caption{Sweep over sparsity strength (lambda).}
+    \label{fig:pareto}
+\end{figure}
+
+In Figure~\ref{fig:sparsity} we see that sparsity smoothly increases during training after the warm up period.
+We see that as the mean gates value decreases sparsity increases as expected.
+
+\begin{figure}[htbp]
+    \centering
+    \begin{subfigure}[b]{0.45\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{figures/sonnet_l0_sparsity.png}
+        \label{fig:sonnet_l0_sparsity}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.45\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{figures/paraphrase_l0_sparsity.png}
+        \label{fig:paraphrase_l0_sparsity}
+    \end{subfigure}
+    \caption{Sparsity and gate activations during training.}
+    \label{fig:sparsity}
+\end{figure}
+
+\subsection{Small Extension of Results}
+After we had collected all of the results we explored applying ReFT to GPT-2 large.
+The results are: for Sparse ReFT with $\lambda=1.5$ we observe ChrF $42.11$.
+
+\subsection{Limitations}
+Given the context of this report we would like to informally call out some limitations in our experiments for rigor: Small scale, missing a random pruning baseline, missing a principled pruning baseline, missing hyperparameter sweeps, only used DiReFT and not LoReFT.
+
+\section{Conclusion}
+We show that ReFT can benefit from $L_0$ regularization to learn which interventions are important at small scale.
+We performed our experiments with a simplified version of ReFT that uses a unique intervention $\Phi$ for each layer and position.
+The direction of this work could be extended to LoReFT~\cite{reft} and to a larger scale with more rigorous parameter searches over the baselines.
+
+\bibliographystyle{unsrt}
+\bibliography{references}
+
+\appendix
+
+\end{document}
